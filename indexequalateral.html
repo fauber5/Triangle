@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Equilateral Triangle Finder</title>
+  <meta name="viewport" content="initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <link href="https://api.mapbox.com/mapbox-gl-js/v2.14.1/mapbox-gl.css" rel="stylesheet" />
+  <style>
+    body { margin:0; font-family:sans-serif; }
+    #map { position:absolute; inset:0; }
+    .panel { position:absolute; left:10px; background:#fff; padding:10px 12px; border-radius:8px; box-shadow:0 4px 12px rgba(0,0,0,.15); z-index:1; }
+    #info { top:10px; width:280px; }
+    #uploader { top:90px; }
+    #controls { top:150px; width:280px; display:grid; gap:6px; }
+    #controls label { font-size:13px; color:#444; }
+    #controls input { width:100%; padding:6px; border:1px solid #ccc; border-radius:6px; }
+    #controls button { padding:6px 10px; border:1px solid #ccc; border-radius:6px; background:#f5f5f5; cursor:pointer; }
+    #controls button:hover { background:#eee; }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+
+  <div class="panel" id="info">Upload a CSV of portals and click “Find Equilateral”.</div>
+
+  <div class="panel" id="uploader">
+    <input type="file" id="csvFile" accept=".csv,.tsv,text/csv,text/tab-separated-values" />
+  </div>
+
+  <div class="panel" id="controls">
+    <label>Side tolerance (%)</label>
+    <input id="tolPct" type="number" value="3" step="0.1" min="0" />
+    <label>Vertex snap radius (m)</label>
+    <input id="snapM" type="number" value="12" step="1" min="1" />
+    <label>Max edge length (m)</label>
+    <!-- Choose a sensible default; 150m keeps triangles “small” without being too strict -->
+    <input id="maxEdgeM" type="number" value="150" step="1" min="1" />
+    <label>Max triangles to draw</label>
+    <input id="maxTriangles" type="number" value="300" step="1" min="1" />
+    <button id="findBtn">Find Equilateral</button>
+    <button id="clearFoundBtn">Clear Results</button>
+  </div>
+
+  <script src="https://api.mapbox.com/mapbox-gl-js/v2.14.1/mapbox-gl.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@turf/turf@6/turf.min.js"></script>
+  <script>
+    // Load token dynamically from token.js
+    const script = document.createElement('script');
+    script.src = 'token.js';
+    script.onload = () => {
+      mapboxgl.accessToken = window.MAPBOX_TOKEN;
+
+      const map = new mapboxgl.Map({
+        container: 'map',
+        style: 'mapbox://styles/mapbox/streets-v11',
+        center: [-77.16, 39.09],
+        zoom: 13
+      });
+
+      let portals = [];
+      let eqPolyCounter = 0;
+      let drawnEqIds = [];
+
+      const CSV_SEP_RE = /,|\t/;
+      const $info = document.getElementById('info');
+
+      function setInfo(msg){ $info.textContent = msg; }
+      function makeDot(color="#007cbf"){
+        const el = document.createElement('div');
+        el.style.width = "8px"; el.style.height="8px";
+        el.style.borderRadius="50%";
+        el.style.background=color;
+        return el;
+      }
+      function colorMarker(p, color){ p.markerEl.style.background=color; }
+
+      function clearEqResults(){
+        drawnEqIds.forEach(({layerId, sourceId})=>{
+          if(map.getLayer(layerId)) map.removeLayer(layerId);
+          if(map.getSource(sourceId)) map.removeSource(sourceId);
+        });
+        drawnEqIds=[];
+        portals.forEach(p=>colorMarker(p,"#007cbf"));
+      }
+
+      function distM(a,b){ return turf.distance([a.lng,a.lat],[b.lng,b.lat],{units:"kilometers"})*1000; }
+      function bearingDeg(a,b){ return turf.bearing([a.lng,a.lat],[b.lng,b.lat]); }
+      function destinationFrom(point,meters,bearing){
+        const feat = turf.destination([point.lng,point.lat], meters/1000, bearing, {units:"kilometers"});
+        const [lng,lat] = feat.geometry.coordinates;
+        return {lat,lng};
+      }
+      function nearEquilateral(a,b,c,tol){
+        const ab=distM(a,b), bc=distM(b,c), ca=distM(c,a);
+        const mean=(ab+bc+ca)/3;
+        const rel=(Math.max(ab,bc,ca)-Math.min(ab,bc,ca))/mean;
+        return rel <= tol;
+      }
+
+      function findEquilateral(){
+        if(portals.length<3){ setInfo("Need at least 3 portals."); return; }
+        clearEqResults();
+
+        const tol = Number(document.getElementById("tolPct").value)/100;
+        const snap = Number(document.getElementById("snapM").value);
+        const maxDraw = Number(document.getElementById("maxTriangles").value);
+
+        // NEW: max edge length (meters). If blank or invalid, treat as Infinity.
+        const maxEdgeMInput = Number(document.getElementById("maxEdgeM").value);
+        const maxEdgeM = Number.isFinite(maxEdgeMInput) && maxEdgeMInput > 0 ? maxEdgeMInput : Infinity;
+
+        const foundKeys = new Set();
+        const results = [];
+
+        function snapToPortal(cand){
+          let best=-1, bestD=Infinity;
+          for(let i=0;i<portals.length;i++){
+            const d=distM(cand,portals[i]);
+            if(d<bestD){bestD=d;best=i;}
+          }
+          return bestD<=snap?{idx:best,d:bestD}:null;
+        }
+
+        const n=portals.length;
+        for(let i=0;i<n;i++){
+          const A=portals[i];
+          for(let j=i+1;j<n;j++){
+            const B=portals[j];
+            const dAB=distM(A,B);
+            if(dAB===0) continue;
+
+            // NEW: skip pairs longer than the max permitted edge length
+            if(dAB > maxEdgeM) continue;
+
+            const theta=bearingDeg(A,B);
+            const C1=snapToPortal(destinationFrom(A,dAB,theta+60));
+            const C2=snapToPortal(destinationFrom(A,dAB,theta-60));
+            for(const hit of [C1,C2]){
+              if(!hit) continue;
+              const k=hit.idx;
+              if(k===i||k===j) continue;
+              const ids=[i,j,k].sort((a,b)=>a-b);
+              const key=ids.join("|");
+              if(foundKeys.has(key)) continue;
+              if(!nearEquilateral(portals[ids[0]],portals[ids[1]],portals[ids[2]],tol)) continue;
+              foundKeys.add(key);
+              results.push(ids);
+              if(results.length>=maxDraw) break;
+            }
+            if(results.length>=maxDraw) break;
+          }
+          if(results.length>=maxDraw) break;
+        }
+
+        results.forEach(ids=>{
+          const coords=ids.map(ii=>[portals[ii].lng,portals[ii].lat]);
+          const sourceId=`eq-src-${eqPolyCounter++}`;
+          const layerId=`eq-lyr-${eqPolyCounter++}`;
+          map.addSource(sourceId,{type:"geojson",data:{type:"Feature",geometry:{type:"Polygon",coordinates:[[...coords,coords[0]]]}}});
+          map.addLayer({id:layerId,type:"line",source:sourceId,paint:{"line-color":"#2ecc71","line-width":3}});
+          drawnEqIds.push({layerId,sourceId});
+          ids.forEach(ii=>colorMarker(portals[ii],"#2ecc71"));
+        });
+        const msgParts = [
+          `Found ${results.length} near-equilateral triangles`,
+          `(tol ${tol*100}%, snap ${snap}m`,
+          isFinite(maxEdgeM) ? `max edge ${maxEdgeM}m)` : `no max edge)`
+        ];
+        setInfo(msgParts.join(' '));
+      }
+
+      // file upload
+      document.getElementById("csvFile").addEventListener("change",e=>{
+        const file=e.target.files?.[0]; if(!file) return;
+        const reader=new FileReader();
+        reader.onload=ev=>{
+          clearEqResults();
+          portals.forEach(p=>p.marker.remove());
+          portals=[];
+          const text=String(ev.target.result).trim();
+          const lines=text.split(/\r?\n/).filter(Boolean);
+          if(lines.length<2){ setInfo("CSV has no data rows."); return; }
+          const headers=lines[0].split(CSV_SEP_RE).map(h=>h.trim().toLowerCase());
+          const latIdx=headers.findIndex(h=>/(lat|latitude)/.test(h));
+          const lonIdx=headers.findIndex(h=>/(lon|lng|longitude)/.test(h));
+          if(latIdx<0||lonIdx<0){ setInfo("No Lat/Lon columns."); return; }
+          const bounds=new mapboxgl.LngLatBounds();
+          lines.slice(1).forEach((line,n)=>{
+            const vals=line.split(CSV_SEP_RE).map(v=>v.trim());
+            const lat=parseFloat(vals[latIdx]); const lng=parseFloat(vals[lonIdx]);
+            if(!Number.isFinite(lat)||!Number.isFinite(lng)) return;
+            const el=makeDot(); const marker=new mapboxgl.Marker({element:el}).setLngLat([lng,lat]).addTo(map);
+            portals.push({lat,lng,markerEl:el,marker});
+            bounds.extend([lng,lat]);
+          });
+          if(portals.length) map.fitBounds(bounds,{padding:40});
+          setInfo(`Loaded ${portals.length} portals. Adjust settings and click “Find Equilateral”.`);
+        };
+        reader.readAsText(file);
+      });
+
+      // button wiring
+      document.getElementById("findBtn").addEventListener("click",findEquilateral);
+      document.getElementById("clearFoundBtn").addEventListener("click",clearEqResults);
+    };
+    document.head.appendChild(script);
+  </script>
+</body>
+</html>

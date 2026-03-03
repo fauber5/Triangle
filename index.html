@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Ingress Portal Map</title>
+  <meta name="viewport" content="initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <link href="https://api.mapbox.com/mapbox-gl-js/v2.14.1/mapbox-gl.css" rel="stylesheet" />
+  <style>
+    :root { --panel-bg: #fff; --panel-shadow: 0 6px 18px rgba(0,0,0,.12); --accent: #0aa; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    #map { position: absolute; inset: 0; }
+    .panel { position: absolute; left: 10px; background: var(--panel-bg); padding: 10px 12px; border-radius: 8px; box-shadow: var(--panel-shadow); z-index: 1; }
+    .panel + .panel { margin-top: 8px; }
+    #info { top: 10px; }
+    #uploader { top: 72px; }
+    #actions { top: 134px; display: flex; gap: 8px; align-items: center; }
+    button { padding: 6px 12px; font-size: 14px; border-radius: 6px; border: 1px solid #ddd; background: #fafafa; cursor: pointer; }
+    button:hover { background: #f0f0f0; }
+    .legend { top: 196px; font-size: 12px; display: grid; gap: 6px; }
+    .key { display: inline-flex; align-items: center; gap: 6px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; border: 1px solid #0002; }
+    .dot.base { background:#007cbf; }
+    .dot.in { background:#2ecc71; }
+    .dot.edge { background:#f39c12; }
+    .dot.out { background:#e74c3c; }
+    .dot.sel { background:#6c5ce7; }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+
+  <div class="panel" id="info">Upload your portal CSV and click 3 portals to form a triangle.</div>
+
+  <div class="panel" id="uploader">
+    <input type="file" id="csvFile" accept=".csv,.tsv,text/csv,text/tab-separated-values" />
+  </div>
+
+  <div class="panel" id="actions">
+    <button id="resetBtn">Reset Triangle</button>
+    <button id="clearUploadBtn" title="Remove all uploaded portals">Clear Portals</button>
+  </div>
+
+  <div class="panel legend">
+    <div class="key"><span class="dot base"></span><span>Unclassified</span></div>
+    <div class="key"><span class="dot in"></span><span>Inside</span></div>
+    <div class="key"><span class="dot edge"></span><span>On Edge</span></div>
+    <div class="key"><span class="dot out"></span><span>Outside</span></div>
+    <div class="key"><span class="dot sel"></span><span>Triangle vertex</span></div>
+  </div>
+
+  <script src="https://api.mapbox.com/mapbox-gl-js/v2.14.1/mapbox-gl.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@turf/turf@6/turf.min.js"></script>
+  <script>
+    // Load Mapbox token from token.js (window.MAPBOX_TOKEN)
+    const script = document.createElement('script');
+    script.src = 'token.js';
+    script.onload = () => {
+      mapboxgl.accessToken = window.MAPBOX_TOKEN;
+
+      const map = new mapboxgl.Map({
+        container: 'map',
+        style: 'mapbox://styles/mapbox/streets-v11',
+        center: [-77.16, 39.09],
+        zoom: 13
+      });
+
+      /*** State ***/
+      let portals = [];          // [{lat,lng,name, markerEl, marker}]
+      let triangleIdxs = [];     // indices into portals[]
+      let triangleLayerAdded = false;
+ 
+      let yellowMarker = null;
+
+      /*** Helpers ***/
+      const $info = document.getElementById('info');
+      const CSV_SEP_RE = /,|\t/;
+
+      function setInfo(msg){ $info.textContent = msg; }
+
+      function makeDot(size=8, color='#007cbf', border='1px solid #0002'){
+        const el = document.createElement('div');
+        el.style.width = size + 'px';
+        el.style.height = size + 'px';
+        el.style.borderRadius = '50%';
+        el.style.background = color;
+        el.style.border = border;
+        el.style.cursor = 'pointer';
+        return el;
+      }
+
+      function colorMarker(portal, cls){
+        const mapClassToColor = {
+          base: '#007cbf',
+          in: '#2ecc71',
+          edge: '#f39c12',
+          out: '#e74c3c',
+          sel: '#6c5ce7'
+        };
+        portal.markerEl.style.background = mapClassToColor[cls] || '#007cbf';
+      }
+
+      function resetTriangle() {
+        if (triangleLayerAdded) {
+          if (map.getLayer('triangle')) map.removeLayer('triangle');
+          if (map.getSource('triangle')) map.removeSource('triangle');
+          triangleLayerAdded = false;
+        }
+        triangleIdxs.length = 0;
+
+ 
+        if (yellowMarker) { yellowMarker.remove(); yellowMarker = null; }
+
+        // Return selected markers to base color unless classification recolors later
+        portals.forEach(p => colorMarker(p, 'base'));
+
+        setInfo('Triangle cleared. Click 3 portals to form a triangle.');
+      }
+
+      function clearAllPortals(){
+        resetTriangle();
+        portals.forEach(p => p.marker.remove());
+        portals = [];
+        setInfo('All portals cleared. Upload a CSV to add portals.');
+      }
+
+      function drawTriangle() {
+        const coords = triangleIdxs.map(i => [portals[i].lng, portals[i].lat]);
+        if (triangleLayerAdded) {
+          if (map.getLayer('triangle')) map.removeLayer('triangle');
+          if (map.getSource('triangle')) map.removeSource('triangle');
+        }
+        map.addSource('triangle', {
+          type: 'geojson',
+          data: {
+            type: 'Feature',
+            geometry: { type: 'Polygon', coordinates: [[...coords, coords[0]]] }
+          }
+        });
+        map.addLayer({
+          id: 'triangle',
+          type: 'fill',
+          source: 'triangle',
+          paint: { 'fill-color': '#088', 'fill-opacity': 0.35 }
+        });
+        triangleLayerAdded = true;
+
+        // Fit bounds to triangle
+        const b = new mapboxgl.LngLatBounds();
+        coords.forEach(c => b.extend(c));
+        map.fitBounds(b, { padding: 40, duration: 600 });
+      }
+
+      function logMarker(name, coords) {
+        console.log(`${name} marker coords:`, coords);
+      }
+
+      function analyzePortals() {
+        const tri = triangleIdxs.map(i => [portals[i].lng, portals[i].lat]);
+        const triangle = turf.polygon([[...tri, tri[0]]]);
+        const [A,B,C] = tri;
+        const edge1 = turf.lineString([A,B]);
+        const edge2 = turf.lineString([B,C]);
+        const edge3 = turf.lineString([C,A]);
+
+        // Classify portals and recolor
+        const inside = [];
+        let onEdge = 0, outside = 0;
+
+        portals.forEach(p => {
+          const pt = turf.point([p.lng, p.lat]);
+          if (
+            turf.booleanPointOnLine(pt, edge1) ||
+            turf.booleanPointOnLine(pt, edge2) ||
+            turf.booleanPointOnLine(pt, edge3)
+          ) {
+            colorMarker(p, 'edge');
+            onEdge++;
+          } else if (turf.booleanPointInPolygon(pt, triangle)) {
+            colorMarker(p, 'in');
+            inside.push(p);
+          } else {
+            colorMarker(p, 'out');
+            outside++;
+          }
+        });
+
+        setInfo(`Inside: ${inside.length}, On Edge: ${onEdge}, Outside: ${outside}`);
+
+        // RED point: minimize variance of split counts across three sub-triangles
+
+
+        // YELLOW point: maximize sum(area * count)
+        let bestY = null, maxValue = -Infinity;
+        for (const p of inside) {
+          const Y = [p.lng, p.lat];
+          const tABY = turf.polygon([[A, B, Y, A]]);
+          const tACY = turf.polygon([[A, C, Y, A]]);
+          const tBCY = turf.polygon([[B, C, Y, B]]);
+          let nABY=0,nACY=0,nBCY=0;
+          for (const q of inside) {
+            if (q === p) continue;
+            const qpt = turf.point([q.lng, q.lat]);
+            if (turf.booleanPointInPolygon(qpt, tABY)) nABY++;
+            else if (turf.booleanPointInPolygon(qpt, tACY)) nACY++;
+            else if (turf.booleanPointInPolygon(qpt, tBCY)) nBCY++;
+          }
+          const value =
+            turf.area(tABY)*nABY +
+            turf.area(tACY)*nACY +
+            turf.area(tBCY)*nBCY;
+          if (value > maxValue) { maxValue = value; bestY = Y; }
+        }
+        if (bestY) {
+          logMarker('Yellow', bestY);
+          const el = makeDot(10, 'yellow', '2px solid #0006');
+          if (yellowMarker) yellowMarker.remove();
+          yellowMarker = new mapboxgl.Marker({ element: el }).setLngLat(bestY).addTo(map);
+        } else {
+          console.warn('No bestY found');
+        }
+      }
+
+      function onPortalClick(idx){
+        // Avoid duplicate selections
+        if (triangleIdxs.includes(idx)) return;
+
+        triangleIdxs.push(idx);
+        colorMarker(portals[idx], 'sel');
+
+        if (triangleIdxs.length === 3) {
+          drawTriangle();
+          analyzePortals();
+        } else {
+          setInfo(`Selected ${triangleIdxs.length}/3 portals…`);
+        }
+      }
+
+      /*** File handling ***/
+      document.getElementById('csvFile').addEventListener('change', (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+          // Clear previous portals if any
+          clearAllPortals();
+
+          const text = String(ev.target.result).trim();
+          const lines = text.split(/\r?\n/).filter(Boolean);
+          if (lines.length < 2) {
+            setInfo('CSV has no data rows.'); return;
+          }
+
+          const headers = lines[0].split(CSV_SEP_RE).map(h => h.trim().replace(/^#/, '').toLowerCase());
+          // Heuristic header names
+          const latIdx = headers.findIndex(h => /(lat|latitude)/.test(h));
+          const lonIdx = headers.findIndex(h => /(lon|lng|longitude)/.test(h));
+          const nameIdx = headers.findIndex(h => /(name|portal)/.test(h));
+
+          if (latIdx < 0 || lonIdx < 0) {
+            setInfo('Could not detect Latitude/Longitude headers.'); return;
+          }
+
+          const bounds = new mapboxgl.LngLatBounds();
+          lines.slice(1).forEach((line, lineNo) => {
+            const values = line.split(CSV_SEP_RE).map(v => v.trim());
+            const lat = parseFloat(values[latIdx]);
+            const lng = parseFloat(values[lonIdx]);
+            if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+
+            const name = nameIdx >= 0 ? values[nameIdx] : `Portal ${lineNo}`;
+            const el = makeDot(8);
+            const marker = new mapboxgl.Marker({ element: el }).setLngLat([lng, lat]).addTo(map);
+
+            const portal = { lat, lng, name, markerEl: el, marker };
+            portals.push(portal);
+
+            el.title = name;
+            el.addEventListener('click', () => onPortalClick(portals.indexOf(portal)));
+
+            bounds.extend([lng, lat]);
+          });
+
+          if (portals.length) {
+            map.fitBounds(bounds, { padding: 40, duration: 600 });
+            setInfo(`Loaded ${portals.length} portals. Click 3 to form a triangle.`);
+          } else {
+            setInfo('No valid coordinates found in the file.');
+          }
+        };
+        reader.readAsText(file);
+      });
+
+      /*** Buttons ***/
+      document.getElementById('resetBtn').addEventListener('click', resetTriangle);
+      document.getElementById('clearUploadBtn').addEventListener('click', clearAllPortals);
+    };
+    document.head.appendChild(script);
+  </script>
+</body>
+</html>

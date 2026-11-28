@@ -1,4 +1,3 @@
-# GitCourse
 # triangles 
 
 Create README.md with:
